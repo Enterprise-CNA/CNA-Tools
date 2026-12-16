@@ -5,8 +5,9 @@
 .DESCRIPTION
     Reads user accounts from one domain or OU and writes a self-contained HTML table
     showing each person's title, department, email, business phone, OU, manager and
-    reporting chain. Names in the Manager and Reporting chain columns are links that
-    jump to that person's row. Missing or inconsistent manager/title data is flagged.
+    reporting chain. People named in the Manager, Reporting chain and Data flags columns
+    are links that jump to that person's row. Missing or inconsistent manager/title data
+    is flagged.
 
     By default nothing is guessed. With -InferMissingManagers the report suggests a
     manager for accounts that have none recorded. Those suggestions are clearly marked
@@ -169,11 +170,29 @@ function Get-TitleTier {
     return 0
 }
 
-# One step in a reporting chain. Id links to the person's row; Basis is set only when
-# this step was inferred by the script rather than read from the directory.
+# A person reference. Id links to that person's row; Tag is a prefix such as [loop];
+# Basis is set only when this step was inferred by the script, not read from the directory.
 function New-ChainEntry {
     param([string]$Text, [string]$Id = '', [string]$Tag = '', [string]$Basis = '')
     return [PSCustomObject]@{ Text = $Text; Id = $Id; Tag = $Tag; Basis = $Basis }
+}
+
+# One line of text with optional people (links) shown after it.
+function New-FlagLine {
+    param([string]$Text, $People = @())
+    return [PSCustomObject]@{ Text = $Text; People = @($People | Where-Object { $_ }) }
+}
+
+# A data flag: bold category, short text and optional people on the first line, then
+# optional indented detail lines (each a New-FlagLine).
+function New-Flag {
+    param([string]$Category, [string]$Text = '', $People = @(), $Lines = @())
+    return [PSCustomObject]@{
+        Category = $Category
+        Text     = $Text
+        People   = @($People | Where-Object { $_ })
+        Lines    = @($Lines | Where-Object { $_ })
+    }
 }
 
 # All directory values are encoded so they cannot be interpreted as HTML or script.
@@ -188,7 +207,7 @@ function ConvertTo-Cell {
     return '<td>{0}</td>' -f (ConvertTo-SafeHtml $Text)
 }
 
-# Renders one chain step. People in the results become links to their row.
+# Renders one person reference. People in the results become links to their row.
 function ConvertTo-ChainHtml {
     param($Entry, [switch]$OmitBasis)
     $text = ConvertTo-SafeHtml $Entry.Text
@@ -198,6 +217,29 @@ function ConvertTo-ChainHtml {
         $text += ' <span class="inferred">(inferred: {0})</span>' -f (ConvertTo-SafeHtml $Entry.Basis)
     }
     return $text
+}
+
+# Renders text followed by its people as comma-separated links.
+function ConvertTo-LineHtml {
+    param($Line)
+    $html = ConvertTo-SafeHtml $Line.Text
+    $people = @($Line.People)
+    if ($people.Count -gt 0) {
+        $html += ' ' + (($people | ForEach-Object { ConvertTo-ChainHtml $_ }) -join ', ')
+    }
+    return $html
+}
+
+function ConvertTo-FlagHtml {
+    param($Flag)
+    $class = 'flag'
+    if ($Flag.Category -like 'Manager infer*') { $class = 'flag inf' }
+    $main = ConvertTo-LineHtml (New-FlagLine -Text $Flag.Text -People $Flag.People)
+    $html = '<div class="{0}"><strong>{1}</strong>: {2}' -f $class, (ConvertTo-SafeHtml $Flag.Category), $main
+    foreach ($line in @($Flag.Lines)) {
+        $html += '<div class="detail">' + (ConvertTo-LineHtml $line) + '</div>'
+    }
+    return $html + '</div>'
 }
 
 #endregion
@@ -290,10 +332,10 @@ foreach ($user in $users) {
 }
 
 # --- 5b. Optional: suggest managers for accounts that have none recorded ---
-$inferred = @{}      # person DN -> @{ Manager = DN; Basis = text }
-$inferFailed = @{}   # person DN -> reason no manager could be suggested
+$inferred = @{}      # person DN -> @{ Manager; Basis; Summary; Lines }
+$inferFailed = @{}   # person DN -> detail lines explaining why no manager could be suggested
 $head = $null
-$headProblem = ''
+$headLine = $null    # explains why no head of organization was applied
 
 if ($InferMissingManagers) {
     Write-Verbose 'Inferring managers for accounts with none recorded'
@@ -305,11 +347,13 @@ if ($InferMissingManagers) {
         $head = $heads[0]
     }
     elseif ($heads.Count -gt 1) {
-        $headProblem = 'more than one account matches a head-of-organization title (' +
-            ((@($heads | ForEach-Object { Get-PersonLabel $_ }) | Sort-Object) -join ', ') + ')'
+        $headPeople = @($heads |
+                ForEach-Object { New-ChainEntry -Text (Get-PersonLabel $_) -Id $idByDN[$_.DistinguishedName] } |
+                Sort-Object Text)
+        $headLine = New-FlagLine -Text 'Head of organization: several accounts match a head title, so none chosen:' -People $headPeople
     }
     else {
-        $headProblem = 'no account in scope matches a head-of-organization title'
+        $headLine = New-FlagLine -Text 'Head of organization: no account in scope matches a head title'
     }
 
     # Group manager-level people by the OU that directly contains them.
@@ -343,25 +387,31 @@ if ($InferMissingManagers) {
             if ($nearestPeople.Count -eq 1) {
                 $inferred[$dn] = @{
                     Manager = $nearestPeople[0].DistinguishedName
-                    Basis   = 'more senior title in the same OU'
+                    Basis   = 'same-OU match'
+                    Summary = 'chosen as the nearest more senior title in the same OU'
+                    Lines   = @()
                 }
                 continue
             }
-            $names = (@($nearestPeople | ForEach-Object { Get-PersonLabel $_ }) | Sort-Object) -join ', '
-            $note = "several equally senior people in the same OU: $names"
+            $tied = @($nearestPeople |
+                    ForEach-Object { New-ChainEntry -Text (Get-PersonLabel $_) -Id $idByDN[$_.DistinguishedName] } |
+                    Sort-Object Text)
+            $ouLine = New-FlagLine -Text 'Same OU: several equally senior, so none chosen:' -People $tied
         }
         else {
-            $note = 'no more senior title found in the same OU'
+            $ouLine = New-FlagLine -Text 'Same OU: no more senior title found'
         }
 
         if ($head) {
             $inferred[$dn] = @{
                 Manager = $head.DistinguishedName
-                Basis   = "defaulted to head of organization; $note"
+                Basis   = 'head-of-organization default'
+                Summary = 'defaulted to the head of the organization'
+                Lines   = @($ouLine)
             }
         }
         else {
-            $inferFailed[$dn] = "$note; $headProblem"
+            $inferFailed[$dn] = @($ouLine, $headLine)
         }
     }
 }
@@ -373,19 +423,23 @@ $report = foreach ($user in $users) {
 
     $title = [string]$user.title
     if ([string]::IsNullOrWhiteSpace($title)) {
-        $flags += 'Title missing: none recorded'
+        $flags += New-Flag -Category 'Title missing' -Text 'none recorded'
     }
     else {
         $key = Get-TitleKey $title
         if (@('', 'tbd', 'tba', 'na', 'none', 'unknown', 'title', 'test') -contains $key) {
-            $flags += "Title placeholder: '$title'"
+            $flags += New-Flag -Category 'Title placeholder' -Text "'$title'"
         }
         else {
             $others = @($titleSpellings[$key].PSBase.Keys | Where-Object { $_ -cne $title } | Sort-Object)
             if ($others.Count -gt 0) {
-                $flags += "Title spelling varies: also entered as '$($others -join "', '")'"
+                $flags += New-Flag -Category 'Title spelling varies' -Text "also entered as '$($others -join "', '")'"
             }
         }
+    }
+
+    if (-not $user.manager) {
+        $flags += New-Flag -Category 'No manager' -Text 'none recorded (expected only at the top of the organization)'
     }
 
     # Follow manager links upward. $seen stops circular data from looping forever.
@@ -409,10 +463,11 @@ $report = foreach ($user in $users) {
             $label = Get-PersonLabel $byDN[$nextDN]
             $chain += New-ChainEntry -Text $label -Id $idByDN[$nextDN] -Tag '[loop]' -Basis $basis
             if ($isDirect -and $nextDN -eq $current.DistinguishedName) {
-                $flags += 'Manager is self: the manager field points to this account'
+                $flags += New-Flag -Category 'Manager is self' -Text 'the manager field points to this account'
             }
             else {
-                $flags += "Reporting loop: the chain repeats at $label"
+                $flags += New-Flag -Category 'Reporting loop' -Text 'the chain repeats at' `
+                    -People (New-ChainEntry -Text $label -Id $idByDN[$nextDN])
             }
             break
         }
@@ -424,16 +479,23 @@ $report = foreach ($user in $users) {
                 $nextDN.EndsWith(",$scopeDN", [System.StringComparison]::OrdinalIgnoreCase)
             if ($inScope) {
                 $tag = '[not returned]'
-                $reason = 'Manager not returned: not a user account, not readable, or disabled and excluded'
+                $category = 'Manager not returned'
+                $reason = 'not a user account, not readable, or disabled and excluded'
             }
             else {
                 $tag = '[outside scope]'
-                $reason = 'Manager outside scope: not looked up'
+                $category = 'Manager outside scope'
+                $reason = 'not looked up'
             }
             $name = Get-RdnValue $nextDN
             $chain += New-ChainEntry -Text $name -Tag $tag
-            if ($isDirect) { $flags += $reason }
-            else { $flags += "Chain incomplete: stops at $tag $name" }
+            if ($isDirect) {
+                $flags += New-Flag -Category $category -Text $reason
+            }
+            else {
+                $flags += New-Flag -Category 'Chain incomplete' -Text "stops at $tag $name, the manager of" `
+                    -People (New-ChainEntry -Text (Get-PersonLabel $current) -Id $idByDN[$current.DistinguishedName])
+            }
             break
         }
 
@@ -441,15 +503,14 @@ $report = foreach ($user in $users) {
         $seen[$nextDN] = $true
         $chain += New-ChainEntry -Text (Get-PersonLabel $current) -Id $idByDN[$nextDN] -Basis $basis
         if ($isDirect -and $basis) {
-            $flags += "Manager inferred: none recorded in the directory; $basis"
+            $inf = $inferred[$user.DistinguishedName]
+            $flags += New-Flag -Category 'Manager inferred' -Text "none recorded in the directory; $($inf.Summary)" -Lines $inf.Lines
         }
     }
 
-    if (-not $user.manager) {
-        $flags += 'No manager: none recorded (expected only at the top of the organization)'
-        if ($inferFailed.ContainsKey($user.DistinguishedName)) {
-            $flags += "Manager inference failed: $($inferFailed[$user.DistinguishedName])"
-        }
+    if (-not $user.manager -and $inferFailed.ContainsKey($user.DistinguishedName)) {
+        $flags += New-Flag -Category 'Manager inference failed' -Text 'no manager could be suggested' `
+            -Lines $inferFailed[$user.DistinguishedName]
     }
 
     [PSCustomObject]@{
@@ -473,7 +534,7 @@ $rows = foreach ($p in $report) {
 
     $chainEntries = @($p.Chain)
     $chainHtml = ($chainEntries | ForEach-Object { ConvertTo-ChainHtml $_ }) -join ' &rarr; '
-    $flagHtml = (@($p.Flags) | ForEach-Object { ConvertTo-SafeHtml $_ }) -join '<br>'
+    $flagHtml = (@($p.Flags) | ForEach-Object { ConvertTo-FlagHtml $_ }) -join ''
 
     # The Manager cell repeats the first chain step, with a disclaimer if it was inferred.
     if ($chainEntries.Count -eq 0) {
@@ -497,7 +558,7 @@ $rows = foreach ($p in $report) {
         ConvertTo-Cell $p.OU
         $managerCell
         "<td>$chainHtml</td>"
-        "<td>$flagHtml</td>"
+        ('<td class="flags">' + $flagHtml + '</td>')
     )
     '<tr id="' + $p.Id + '"' + $class + '>' + ($cells -join '') + '</tr>'
 }
@@ -505,8 +566,7 @@ $rows = foreach ($p in $report) {
 $flaggedCount = @($report | Where-Object { @($_.Flags).Count -gt 0 }).Count
 $summary = $report |
     ForEach-Object { $_.Flags } |
-    ForEach-Object { ($_ -split ':', 2)[0] } |
-    Group-Object |
+    Group-Object Category |
     Sort-Object Name |
     ForEach-Object { '<li>{0}: {1}</li>' -f (ConvertTo-SafeHtml $_.Name), $_.Count }
 
@@ -516,17 +576,22 @@ if ($IncludeDisabled) { $disabledNote = 'included' }
 # Notice shown above the table when managers were inferred.
 $notice = ''
 if ($InferMissingManagers) {
-    $sameOuCount = @($inferred.Values | Where-Object { $_.Basis -like 'more senior*' }).Count
+    $sameOuCount = @($inferred.Values | Where-Object { $_.Basis -like 'same-OU*' }).Count
     $headCount = $inferred.Count - $sameOuCount
-    if ($head) { $headText = 'Head of organization used: ' + (Get-PersonLabel $head) + '.' }
-    else { $headText = 'No head of organization was applied: ' + $headProblem + '.' }
+    if ($head) {
+        $headEntry = New-ChainEntry -Text (Get-PersonLabel $head) -Id $idByDN[$head.DistinguishedName]
+        $headHtml = 'Head of organization used: ' + (ConvertTo-ChainHtml $headEntry) + '.'
+    }
+    else {
+        $headHtml = ConvertTo-LineHtml $headLine
+    }
     $notice = @"
 <div class="notice">
 <strong>Notice: this report was dynamically generated.</strong>
 Where the directory has no manager recorded, this script suggested one: a person with a more senior title in the same OU, otherwise the head of the organization.
 These managers are <em>inferred</em>, not read from the directory. They are marked "inferred" in the Manager and Reporting chain columns and should be verified before use.
 <br>$($inferred.Count) managers inferred ($sameOuCount from the same OU, $headCount defaulted to the head of the organization); $($inferFailed.Count) could not be inferred.
-$(ConvertTo-SafeHtml $headText)
+<br>$headHtml
 </div>
 "@
 }
@@ -549,6 +614,11 @@ tr:target { background: #cfe0ff; outline: 2px solid #0b57d0; }
 a { color: #0b57d0; }
 .missing { color: #a33; font-style: italic; }
 .inferred { color: #7a4b00; font-style: italic; }
+td.flags { min-width: 260px; }
+.flag { margin: 0 0 6px 0; }
+.flag:last-child { margin-bottom: 0; }
+.flag.inf strong { color: #7a4b00; }
+.detail { margin: 2px 0 0 12px; font-size: 12px; color: #444; }
 .notice { border: 1px solid #c9a227; background: #fff8e1; padding: 10px 12px; margin: 12px 0; font-size: 13px; }
 .hint { font-size: 13px; color: #555; }
 </style>
@@ -563,7 +633,7 @@ Accounts: $($report.Count) (disabled accounts $disabledNote). Rows with flags: $
 <ul>
 $($summary -join "`n")
 </ul>
-<p class="hint">Click a name in the Manager or Reporting chain column to jump to that person's row. Use your browser's Back button to return.</p>
+<p class="hint">Click a name in the Manager, Reporting chain or Data flags column to jump to that person's row. Use your browser's Back button to return.</p>
 $notice
 <table>
 <thead><tr><th>Name</th><th>Title</th><th>Department</th><th>Email</th><th>Business phone</th><th>OU</th><th>Manager</th><th>Reporting chain (direct manager first)</th><th>Data flags</th></tr></thead>
