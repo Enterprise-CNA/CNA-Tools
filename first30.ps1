@@ -1,5 +1,5 @@
 <#
-    first30.ps1 - the Windows "first 30 minutes" kit for CCDC.
+    first30.ps1 - the Windows "first 30 minutes" kit.
     Counterpart to first30.sh.
     Written and maintained by kernel.panic.
 
